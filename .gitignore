@@ -1,0 +1,16 @@
+# Virtual environments
+.venv/
+
+# Python bytecode / caches
+__pycache__/
+*.pyc
+
+# Local databases
+*.db
+
+# Test and lint caches
+.pytest_cache/
+.ruff_cache/
+
+# Local environment files
+.env
