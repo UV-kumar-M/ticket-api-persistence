@@ -7,16 +7,18 @@ the real ``tickets.db`` file is never opened or mutated.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, func, select
+from sqlalchemy import create_engine, event, func, inspect, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 import app.seed as seed_module
+from alembic import command
 from app.database import Base, get_db
 from app.main import app
 from app.models import Comment, Ticket, User
@@ -30,9 +32,12 @@ PROBLEM_MEDIA_TYPE = "application/problem+json"
 # ---------------------------------------------------------------------------
 
 
-def parse_datetime(value: str) -> datetime:
-    """Parse a JSON timestamp into a ``datetime``."""
-    return datetime.fromisoformat(value)
+def assert_utc_datetime(value: str) -> datetime:
+    """Parse a JSON timestamp and assert it carries an explicit UTC offset."""
+    parsed = datetime.fromisoformat(value)
+    assert parsed.tzinfo is not None, f"{value!r} has no explicit UTC offset"
+    assert parsed.utcoffset() == timedelta(0), f"{value!r} is not UTC"
+    return parsed
 
 
 def assert_problem_details(
@@ -240,7 +245,7 @@ def test_create_user_returns_201_and_lowercases_email(client: TestClient) -> Non
     assert user["name"] == "Ada Example"
     assert user["email"] == "ada@example.com"
     assert user["role"] == "agent"
-    assert parse_datetime(user["created_at"])
+    assert_utc_datetime(user["created_at"])
 
 
 def test_create_user_duplicate_email_returns_409_problem_details(
@@ -347,8 +352,8 @@ def test_create_ticket_returns_201_with_defaults(client: TestClient) -> None:
     assert ticket["status"] == "open"
     assert ticket["priority"] == "medium"
     assert ticket["reporter_id"] == reporter["id"]
-    assert parse_datetime(ticket["created_at"])
-    assert parse_datetime(ticket["updated_at"])
+    assert_utc_datetime(ticket["created_at"])
+    assert_utc_datetime(ticket["updated_at"])
 
 
 def test_create_ticket_accepts_explicit_status_and_priority(
@@ -598,7 +603,7 @@ def test_patch_ticket_preserves_untouched_fields(client: TestClient) -> None:
     assert updated["status"] == ticket["status"]
     assert updated["reporter_id"] == ticket["reporter_id"]
     assert updated["created_at"] == ticket["created_at"]
-    assert parse_datetime(updated["updated_at"]) >= parse_datetime(
+    assert assert_utc_datetime(updated["updated_at"]) >= assert_utc_datetime(
         ticket["updated_at"]
     )
 
@@ -672,7 +677,7 @@ def test_create_comment_returns_201(client: TestClient) -> None:
     assert comment["ticket_id"] == ticket["id"]
     assert comment["author_id"] == author["id"]
     assert comment["body"] == "Thanks for the report."
-    assert parse_datetime(comment["created_at"])
+    assert_utc_datetime(comment["created_at"])
 
 
 def test_create_comment_missing_ticket_returns_404_problem_details(
@@ -852,6 +857,78 @@ def test_delete_ticket_returns_empty_204_and_cascades_comments(
         instance=f"/tickets/{ticket['id']}",
         title="Ticket Not Found",
     )
+
+
+# ---------------------------------------------------------------------------
+# Timestamp serialization
+# ---------------------------------------------------------------------------
+
+
+def test_response_timestamps_include_explicit_utc_offset(
+    client: TestClient,
+) -> None:
+    reporter = create_user(client)
+    ticket = create_ticket(client, reporter["id"])
+    comment = create_comment(client, ticket["id"], reporter["id"])
+
+    users_response = client.get("/users")
+    tickets_response = client.get("/tickets")
+    detail_response = client.get(f"/tickets/{ticket['id']}")
+    comments_response = client.get(f"/tickets/{ticket['id']}/comments")
+    patch_response = client.patch(
+        f"/tickets/{ticket['id']}",
+        json={"status": "resolved"},
+    )
+    for response in (
+        users_response,
+        tickets_response,
+        detail_response,
+        comments_response,
+        patch_response,
+    ):
+        assert response.status_code == 200, response.text
+
+    users = users_response.json()
+    tickets = tickets_response.json()
+    detail = detail_response.json()
+    comments = comments_response.json()
+    patched = patch_response.json()
+
+    assert_utc_datetime(reporter["created_at"])
+    assert_utc_datetime(users["items"][0]["created_at"])
+
+    for ticket_body in (ticket, tickets["items"][0], detail, patched):
+        assert_utc_datetime(ticket_body["created_at"])
+        assert_utc_datetime(ticket_body["updated_at"])
+
+    assert_utc_datetime(comment["created_at"])
+    assert_utc_datetime(comments["items"][0]["created_at"])
+    assert_utc_datetime(detail["comments"][0]["created_at"])
+    assert_utc_datetime(detail["reporter"]["created_at"])
+
+
+# ---------------------------------------------------------------------------
+# Alembic migrations
+# ---------------------------------------------------------------------------
+
+
+def test_alembic_migrations_create_expected_tables(tmp_path: Path) -> None:
+    project_root = Path(__file__).resolve().parents[1]
+    alembic_config = Config(str(project_root / "alembic.ini"))
+    database_path = tmp_path / "migration_smoke.db"
+    database_url = f"sqlite:///{database_path.as_posix()}"
+    alembic_config.set_main_option("sqlalchemy.url", database_url)
+
+    command.upgrade(alembic_config, "head")
+
+    engine = create_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            table_names = set(inspect(connection).get_table_names())
+    finally:
+        engine.dispose()
+
+    assert {"users", "tickets", "comments"} <= table_names
 
 
 # ---------------------------------------------------------------------------

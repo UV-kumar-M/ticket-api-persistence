@@ -3,13 +3,30 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    """Attach UTC to naive datetimes so JSON responses carry an explicit offset."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt
+
+
+UTCDatetime = Annotated[datetime, AfterValidator(_ensure_utc)]
 
 
 class UserRole(str, Enum):
@@ -80,7 +97,7 @@ class UserResponse(BaseModel):
     name: str
     email: str
     role: UserRole
-    created_at: datetime
+    created_at: UTCDatetime
 
 
 class TicketCreate(BaseModel):
@@ -130,8 +147,8 @@ class TicketResponse(BaseModel):
     status: TicketStatus
     priority: TicketPriority
     reporter_id: int
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
 
 
 class CommentCreate(BaseModel):
@@ -157,7 +174,7 @@ class CommentResponse(BaseModel):
     ticket_id: int
     author_id: int
     body: str
-    created_at: datetime
+    created_at: UTCDatetime
 
 
 class TicketDetailResponse(TicketResponse):
